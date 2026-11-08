@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<!--
+  ==========================================================================================
+   ROB2 PHONE OPERATOR  (test page)                                              REV 1.1
+  ==========================================================================================
+   REV 1.1 (2026-11-08)  TEST TOPICS MOVED to robot/bot1/test/... (the Beelink's ACL only lets user
+                         bot1 use robot/bot1/#). Settings saved by REV 1.0 are moved over by themselves.
+   REV 1.0 (2026-11-08)  first version - internal test, NO video yet (added later)
+     • The operator's phone (any browser: iPhone or Android) sends the 11 LED / motion
+       commands to the robot through the BEELINK MQTT broker:
+           this page (wss 8084) => Beelink (rob21ab.duckdns.org) => (8883) S20 FE app REV 2.0
+                                                                    => (USB-C) ESP32-S3 (unchanged)
+     • TEST topics (never clash with the tablet final1):
+           robot/bot1/test/cmd     this page -> S20   {"cmd":"FORWARD","mode":"led","seq":12}
+                                                    {"cmd":"ESTOP"} / {"cmd":"RESET"}
+           robot/bot1/test/op      this page online / offline ("last will" = offline if the page dies)
+           robot/bot1/test/bridge  the S20 online / offline
+           robot/bot1/test/state   the S20's report: USB, ESP32 state, LED, battery (2x per second)
+     • LED ONLY (default): tap a colour -> the robot's LED shows it, wheels stay still.
+       DRIVE: HOLD a button -> the robot moves gently, let go -> STOP.
+     • The page repeats the command 10x per second. If it stops (page closed, phone asleep,
+       internet lost) the S20 stops the robot after 0.6 s.
+     • Settings (server, user, password, topic start) are typed once and remembered in this browser.
+  ==========================================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Rob2 Phone Operator</title>
+<!-- mqtt.js: the MQTT library for web pages (loaded from the internet) -->
+<script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; padding: 12px; background: #121212; color: #eee;
+         font-family: -apple-system, system-ui, Roboto, sans-serif;
+         user-select: none; -webkit-user-select: none; }
+  h1 { font-size: 19px; margin: 4px 0 8px; }
+  h1 small { color: #888; font-weight: normal; font-size: 13px; }
+  .lights { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .pill { padding: 5px 10px; border-radius: 14px; font-size: 13px; background: #333; }
+  .pill.ok { background: #1b5e20; } .pill.bad { background: #7f1d1d; } .pill.wait { background: #5d4a00; }
+  .robot { display: flex; align-items: center; gap: 10px; background: #1e1e1e; border-radius: 10px;
+           padding: 8px 10px; font-size: 13px; font-family: ui-monospace, Menlo, monospace; margin-bottom: 8px; }
+  .dot { width: 34px; height: 34px; border-radius: 50%; background: #333; flex: none;
+         box-shadow: 0 0 12px rgba(255,255,255,.15); border: 2px solid #444; }
+  .mode { display: flex; margin-bottom: 8px; border-radius: 10px; overflow: hidden; }
+  .mode button { flex: 1; padding: 12px; border: 0; font-size: 15px; font-weight: bold; background: #2a2a2a; color: #aaa; }
+  .mode button.on.led { background: #2962ff; color: #fff; }
+  .mode button.on.drive { background: #ff6d00; color: #000; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; touch-action: none; }
+  .grid button { height: 78px; border: 0; border-radius: 12px; font-size: 13px; font-weight: 600;
+                 line-height: 1.25; opacity: .55; touch-action: none; }
+  .grid button.sel { opacity: 1; outline: 3px solid #fff; }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  .row button { flex: 1; height: 66px; border: 0; border-radius: 12px; font-size: 17px; font-weight: bold; }
+  #estop { background: #d50000; color: #fff; font-size: 21px; }
+  #reset { background: #5a5a5a; color: #fff; }
+  #log { margin-top: 10px; font-size: 12px; color: #999; font-family: ui-monospace, Menlo, monospace;
+         white-space: pre-wrap; min-height: 60px; }
+  details { margin-top: 12px; background: #1e1e1e; border-radius: 10px; padding: 8px 10px; }
+  summary { font-weight: bold; font-size: 15px; padding: 4px 0; }
+  label { display: block; font-size: 12px; color: #aaa; margin-top: 8px; }
+  input { width: 100%; padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #444;
+          background: #111; color: #fff; user-select: text; -webkit-user-select: text; }
+  #connect { width: 100%; margin-top: 10px; padding: 12px; font-size: 16px; font-weight: bold;
+             border: 0; border-radius: 10px; background: #00c853; color: #000; }
+</style>
+</head>
+<body>
+
+<h1>ROB2 PHONE OPERATOR <small>REV 1.1 · test</small></h1>
+
+<!-- 3 "lights": the Beelink, the S20 on the robot, the USB cable to the ESP32 -->
+<div class="lights">
+  <span class="pill" id="pMqtt">Beelink: off</span>
+  <span class="pill" id="pBridge">S20: ?</span>
+  <span class="pill" id="pUsb">USB: ?</span>
+</div>
+
+<!-- what the robot says (from the S20) -->
+<div class="robot">
+  <div class="dot" id="ledDot"></div>
+  <div id="robotText">no news from the robot yet</div>
+</div>
+
+<!-- LED ONLY / DRIVE -->
+<div class="mode">
+  <button id="mLed" class="on led">LED ONLY<br><small>wheels still</small></button>
+  <button id="mDrive" class="drive">DRIVE<br><small>hold = move</small></button>
+</div>
+
+<!-- the 11 buttons (made by the script below) -->
+<div class="grid" id="grid"></div>
+
+<div class="row">
+  <button id="estop">E-STOP</button>
+  <button id="reset">RESET<br>E-STOP</button>
+</div>
+
+<div id="log"></div>
+
+<!-- SETTINGS: typed once, remembered in this browser -->
+<details id="setup">
+  <summary>⚙️ SETTINGS (Beelink)</summary>
+  <label>Server (Beelink)</label>       <input id="sHost" value="rob21ab.duckdns.org" autocapitalize="off" autocorrect="off">
+  <label>Port (secure WebSocket)</label><input id="sPort" value="8084" inputmode="numeric">
+  <label>User (same as the tablet)</label><input id="sUser" value="bot1" autocapitalize="off" autocorrect="off">
+  <label>Password (same as the tablet)</label><input id="sPass" type="password">
+  <label>Topic start (test topics)</label><input id="sTopic" value="robot/bot1/test" autocapitalize="off" autocorrect="off">
+  <button id="connect">SAVE + CONNECT</button>
+</details>
+
+<script>
+// =========================================================================================
+//  THE 11 COMMANDS - same words and colours as the ESP32 (CMD_WORD / CMD_COLOR) and the S20
+// =========================================================================================
+const CMDS = {
+  DIAG_FWD_LEFT:  { label: 'DIAG<br>FWD-LEFT',   led: 'LIME',    rgb: '#AEEA00' },
+  FORWARD:        { label: 'FORWARD',            led: 'GREEN',   rgb: '#00C853' },
+  DIAG_FWD_RIGHT: { label: 'DIAG<br>FWD-RIGHT',  led: 'PINK',    rgb: '#FF80AB' },
+  STRAFE_LEFT:    { label: 'STRAFE<br>LEFT',     led: 'BLUE',    rgb: '#2962FF' },
+  STOP:           { label: 'STOP',               led: 'WHITE',   rgb: '#E0E0E0' },
+  STRAFE_RIGHT:   { label: 'STRAFE<br>RIGHT',    led: 'CYAN',    rgb: '#00B8D4' },
+  DIAG_BACK_LEFT: { label: 'DIAG<br>BACK-LEFT',  led: 'PURPLE',  rgb: '#8000FF' },
+  BACKWARD:       { label: 'BACKWARD',           led: 'ORANGE',  rgb: '#FF6D00' },
+  DIAG_BACK_RIGHT:{ label: 'DIAG<br>BACK-RIGHT', led: 'TEAL',    rgb: '#1DE9B6' },
+  ROTATE_LEFT:    { label: 'ROTATE<br>LEFT',     led: 'MAGENTA', rgb: '#D500F9' },
+  _gap:           null,                                            // empty spot in the grid
+  ROTATE_RIGHT:   { label: 'ROTATE<br>RIGHT',    led: 'YELLOW',  rgb: '#FFD600' },
+};
+// colour of each LED word the robot can report (for the round "LED" dot)
+const LED_HEX = { WHITE:'#E0E0E0', GREEN:'#00C853', ORANGE:'#FF6D00', BLUE:'#2962FF', CYAN:'#00B8D4',
+  MAGENTA:'#D500F9', YELLOW:'#FFD600', LIME:'#AEEA00', PINK:'#FF80AB', PURPLE:'#8000FF', TEAL:'#1DE9B6',
+  RED:'#D50000', GREY:'#9E9E9E' };
+
+const $ = id => document.getElementById(id);
+let client = null;            // the MQTT connection
+let T = 'robot/bot1/test';      // topic start
+let current = 'STOP';         // the command being sent now
+let drive = false;            // false = LED ONLY, true = DRIVE
+let seq = 0;
+let lastState = 0;            // when the S20 last reported
+
+function log(msg) {
+  const el = $('log');
+  el.textContent = (new Date().toLocaleTimeString() + '  ' + msg + '\n' + el.textContent).split('\n').slice(0, 8).join('\n');
+}
+function pill(id, text, cls) { const p = $(id); p.textContent = text; p.className = 'pill ' + (cls || ''); }
+function isDark(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) < 140;
+}
+
+// ---------- build the 11 buttons ----------
+const buttons = {};
+for (const [word, c] of Object.entries(CMDS)) {
+  if (!c) { $('grid').appendChild(document.createElement('div')); continue; }
+  const b = document.createElement('button');
+  b.innerHTML = c.label + '<br><small>' + c.led + '</small>';
+  b.style.background = c.rgb;
+  b.style.color = isDark(c.rgb) ? '#fff' : '#000';
+  // finger down = this command.  DRIVE: finger up = STOP (hold to move)
+  b.addEventListener('pointerdown', e => { e.preventDefault(); select(word); });
+  const up = () => { if (drive) select('STOP'); };
+  b.addEventListener('pointerup', up);
+  b.addEventListener('pointercancel', up);
+  b.addEventListener('pointerleave', up);
+  b.addEventListener('contextmenu', e => e.preventDefault());   // no long-press menu
+  buttons[word] = b;
+  $('grid').appendChild(b);
+}
+function select(word) {
+  current = word;
+  for (const [w, b] of Object.entries(buttons)) b.classList.toggle('sel', w === word);
+  sendCmd();                                    // send at once (then 10x per second)
+}
+
+// ---------- LED ONLY / DRIVE ----------
+function setMode(d) {
+  drive = d;
+  $('mLed').className = 'led' + (d ? '' : ' on');
+  $('mDrive').className = 'drive' + (d ? ' on' : '');
+  select('STOP');
+  log(d ? 'mode DRIVE: hold a button to move' : 'mode LED ONLY: wheels stay still');
+}
+$('mLed').onclick = () => setMode(false);
+$('mDrive').onclick = () => setMode(true);
+
+// ---------- E-STOP / RESET ----------
+$('estop').onclick = () => { select('STOP'); publish('cmd', '{"cmd":"ESTOP"}'); log('E-STOP sent'); };
+$('reset').onclick = () => { select('STOP'); publish('cmd', '{"cmd":"RESET"}'); log('RESET sent'); };
+
+// ---------- MQTT ----------
+function publish(sub, msg, retain) {
+  if (client && client.connected) client.publish(T + '/' + sub, msg, { qos: 0, retain: !!retain });
+}
+function sendCmd() {
+  publish('cmd', JSON.stringify({ cmd: current, mode: drive ? 'drive' : 'led', seq: ++seq }));
+}
+setInterval(sendCmd, 100);                      // 10x per second: silence = the S20 stops the robot
+
+// settings: remembered in this browser (wrapped in try: some browsers block storage)
+const KEYS = ['sHost', 'sPort', 'sUser', 'sPass', 'sTopic'];
+function loadSettings() {
+  try { for (const k of KEYS) { const v = localStorage.getItem('rob2op_' + k); if (v !== null) $(k).value = v; } } catch (e) {}
+  if ($('sTopic').value.trim().startsWith('rob2test/')) $('sTopic').value = 'robot/bot1/test';   // REV 1.1
+}
+function saveSettings() {
+  try { for (const k of KEYS) localStorage.setItem('rob2op_' + k, $(k).value); } catch (e) {}
+}
+
+function connect() {
+  if (client) { try { client.end(true); } catch (e) {} client = null; }
+  T = $('sTopic').value.trim().replace(/\/+$/, '') || 'robot/bot1/test';
+  const url = 'wss://' + $('sHost').value.trim() + ':' + ($('sPort').value.trim() || '8084') + '/mqtt';
+  pill('pMqtt', 'Beelink: connecting…', 'wait');
+  log('connecting to ' + url);
+  client = mqtt.connect(url, {
+    username: $('sUser').value.trim(),
+    password: $('sPass').value,
+    clientId: 'rob2test-op-' + Math.random().toString(16).slice(2, 8),
+    keepalive: 20,
+    reconnectPeriod: 2000,                      // retry every 2 s
+    connectTimeout: 8000,
+    clean: true,
+    will: { topic: T + '/op', payload: 'offline', retain: true, qos: 0 },   // the page dies -> "offline"
+  });
+  client.on('connect', () => {
+    pill('pMqtt', 'Beelink: CONNECTED', 'ok');
+    log('connected to the Beelink');
+    client.publish(T + '/op', 'online', { retain: true });                   // "the operator is here"
+    client.subscribe([T + '/state', T + '/bridge']);
+  });
+  client.on('reconnect', () => pill('pMqtt', 'Beelink: reconnecting…', 'wait'));
+  client.on('offline', () => pill('pMqtt', 'Beelink: offline', 'bad'));
+  client.on('error', e => { pill('pMqtt', 'Beelink: ' + e.message, 'bad'); log('error: ' + e.message); });
+  client.on('message', (topic, payload) => {
+    const msg = payload.toString();
+    if (topic === T + '/bridge') {
+      pill('pBridge', 'S20: ' + (msg === 'online' ? 'ONLINE' : 'offline'), msg === 'online' ? 'ok' : 'bad');
+      log('S20 ' + msg);
+    } else if (topic === T + '/state') {
+      let s; try { s = JSON.parse(msg); } catch (e) { return; }
+      lastState = Date.now();
+      pill('pUsb', 'USB: ' + (s.usb ? 'OK' : 'unplugged'), s.usb ? 'ok' : 'bad');
+      const v = x => (x === undefined || x === null || x === '') ? '?' : x;      // missing -> "?"
+      const ledWord = String(v(s.led)).split(' ')[0];
+      $('ledDot').style.background = LED_HEX[ledWord] || '#333';
+      $('robotText').innerHTML = 'state <b>' + v(s.state) + '</b> · LED <b>' + v(s.led) + '</b><br>' +
+        'bat ' + v(s.bat) + ' · fw ' + v(s.fw);
+    }
+  });
+}
+$('connect').onclick = () => { saveSettings(); $('setup').open = false; connect(); };
+
+// no news from the S20 for 2 s -> show it
+setInterval(() => {
+  if (lastState && Date.now() - lastState > 2000) {
+    $('robotText').textContent = 'no news from the robot for ' + Math.round((Date.now() - lastState) / 1000) + ' s';
+    $('ledDot').style.background = '#333';
+  }
+}, 1000);
+
+// the page goes to the background (phone locked, other app) -> STOP right away
+document.addEventListener('visibilitychange', () => { if (document.hidden) select('STOP'); });
+
+// ---------- start ----------
+loadSettings();
+select('STOP');
+if (!window.mqtt) log('!! mqtt.js could not load (no internet?)');
+else if ($('sPass').value) connect();           // password known -> connect at once
+else { $('setup').open = true; log('type the password in SETTINGS, then SAVE + CONNECT'); }
+</script>
+</body>
+</html>
