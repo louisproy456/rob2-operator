@@ -2,6 +2,9 @@
 <!--
   Rob2 Operator - universal browser controller for Rob2
   =====================================================
+  REV 2.10 (2026-12-18)  - LOCKSTEP AUTO. "Auto" now prefers EMQX first, then the Beelink (the SAME order the
+      S20 app uses), so the operator and the robot always land on the SAME broker and can never split. When
+      connected but the robot isn't seen, the status now says to check the robot is on the same broker.
   REV 2.9  (2026-12-18)  - DEFAULT BROKER = EMQX (the Beelink is down). A fresh device now starts on EMQX;
       the Auto / Beelink / EMQX switch still lets anyone go back to the Beelink whenever they choose. Fill
       the EMQX login in Settings. (Only the stored default changed; a device that already chose a broker keeps it.)
@@ -776,7 +779,7 @@ let homeProbe = null, homeProbeClient = null;    // while on EMQX (Auto): watch 
 
 function loadBackup() { let s = {}; try { s = JSON.parse(localStorage.getItem(SETTINGS2_KEY) || "{}"); } catch (e) {} return Object.assign({}, DEFAULTS2, s); }
 function haveBackup() { const s = loadBackup(); return !!(s.host && s.user && s.pass); }
-function brokerMode() { const m = localStorage.getItem(BROKER_MODE_KEY); return (m === "primary" || m === "auto") ? m : "backup"; }   // REV 2.9: default EMQX (Beelink down)
+function brokerMode() { const m = localStorage.getItem(BROKER_MODE_KEY); return (m === "primary" || m === "backup") ? m : "auto"; }   // REV 2.10: default lockstep Auto (EMQX-first)
 function setBrokerMode(m) { try { localStorage.setItem(BROKER_MODE_KEY, m); } catch (e) {} }
 function brokerName(which) { return which === "backup" ? "EMQX" : "Beelink"; }
 function brokerConf(which) {
@@ -784,12 +787,22 @@ function brokerConf(which) {
   if (which === "backup") { const b = loadBackup(); return { host: b.host, port: b.port, path: b.path, user: b.user, pass: b.pass, robot: p.robot || DEFAULTS.robot }; }
   return p;   // primary = the Beelink settings
 }
-function initialBroker() { const m = brokerMode(); if (m === "backup" && haveBackup()) return "backup"; return "primary"; }
+// REV 2.10 — LOCKSTEP AUTO: in "auto" both ends prefer the SAME broker first (EMQX while the Beelink is
+// down), so the operator and the robot always pick the same one and can never split.
+function autoPreferred() { return haveBackup() ? "backup" : "primary"; }
+function autoOther() { return autoPreferred() === "backup" ? "primary" : "backup"; }
+function initialBroker() {
+  const m = brokerMode();
+  if (m === "primary") return "primary";
+  if (m === "backup")  return haveBackup() ? "backup" : "primary";
+  return autoPreferred();                       // auto: EMQX first
+}
 function nextBroker(cur) {
   const m = brokerMode();
   if (m === "primary") return "primary";
-  if (m === "backup") return haveBackup() ? "backup" : "primary";
-  return haveBackup() ? (cur === "primary" ? "backup" : "primary") : "primary";   // auto
+  if (m === "backup")  return haveBackup() ? "backup" : "primary";
+  if (!haveBackup())   return "primary";        // auto, no EMQX
+  return cur === autoPreferred() ? autoOther() : autoPreferred();   // auto: flip to the other
 }
 function switchBroker(which) { if (link.client) { try { link.client.end(true); } catch (e) {} } link.client = null; openBroker(which); }
 
@@ -809,8 +822,9 @@ function stopHomeProbe() { if (homeProbe) { clearTimeout(homeProbe); homeProbe =
 function startHomeProbe() {
   stopHomeProbe();
   homeProbe = setTimeout(function tick() {
-    if (brokerMode() !== "auto" || link.which !== "backup" || !link.connected) return;
-    const p = loadSettings();
+    if (brokerMode() !== "auto" || link.which === autoPreferred() || !link.connected) return;
+    const pref = autoPreferred();
+    const p = pref === "backup" ? loadBackup() : loadSettings();
     if (!(p.host && p.user && p.pass)) { homeProbe = setTimeout(tick, 60000); return; }
     const local = p.host === "localhost" || p.host.startsWith("127.");
     const url = `${local ? "ws" : "wss"}://${p.host}:${p.port}${p.path}`;
@@ -819,7 +833,7 @@ function startHomeProbe() {
     homeProbeClient = probe;
     probe.on("connect", () => {
       if (done) return; done = true; try { probe.end(true); } catch (e) {} homeProbeClient = null;
-      if (brokerMode() === "auto" && link.which === "backup") { say("ok", "Beelink is back \u2014 switching home."); switchBroker("primary"); }
+      if (brokerMode() === "auto" && link.which !== autoPreferred()) { say("ok", brokerName(autoPreferred()) + " is reachable \u2014 switching to it."); switchBroker(autoPreferred()); }
     });
     const fail = () => { if (done) return; done = true; try { probe.end(true); } catch (e) {} homeProbeClient = null; homeProbe = setTimeout(tick, 60000); };
     probe.on("error", fail); probe.on("close", fail);
@@ -960,7 +974,7 @@ function openBroker(which) {
     // After a reconnect while driving, say it again (MQTT may have published our Last Will).
     if (drive.armed) { client.publish(link.T.op_status, "online", { qos: 1, retain: true }); link.online = true; }
     // REV 2.7: parked on EMQX in Auto -> watch the Beelink and come home when it answers.
-    if (brokerMode() === "auto" && link.which === "backup") startHomeProbe(); else stopHomeProbe();
+    if (brokerMode() === "auto" && link.which !== autoPreferred()) startHomeProbe(); else stopHomeProbe();
   });
 
   client.on("message", (topic, payload) => {
@@ -1169,7 +1183,7 @@ function renderLink() {
                               `Robot '${link.robot}': ${link.robotStatus}`);
   box.appendChild(line(`Robot '${link.robot}'  link: ${link.robotStatus}   state report: ${fresh ? "fresh" : "STALE / none"}`));
   if (link.connected && !online)
-    box.appendChild(line("→ robot not reachable: is final1 open on the tablet, with MQTT + USB green?"));
+    box.appendChild(line(`→ On ${brokerName(link.which)}, but robot '${link.robot}' isn't here. The robot's phone (final1) must be on the SAME broker — its M light should be ${link.which === "backup" ? "BLUE (EMQX)" : "GREEN (Beelink)"} — with the same robot id, and MQTT + USB green.`));
   if (s && Object.keys(s).length) {
     const num = (x, d) => (typeof x === "number" ? (x >= 0 ? "+" : "") + x.toFixed(d) : "?");
     box.appendChild(line(`CHAIN   bridge=${s.bridge ?? "?"} rev ${s.bridge_rev ?? "-"}   ESP32 firmware ${s.fw ?? "?"}   ESP32 LED reports: ${s.led ?? "?"}`));
