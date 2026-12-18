@@ -2,6 +2,9 @@
 <!--
   Rob2 Operator - universal browser controller for Rob2
   =====================================================
+  REV 2.11 (2026-12-18)  - VISIBLE VIDEO BUTTON. Added a 📹 Video on/off button to the control strip that
+      the SIMPLE screen actually shows (the old "Show the robot's camera" checkbox was hidden on the simple
+      screen, so a laptop/phone had no way to start the camera). Everything else unchanged.
   REV 2.10 (2026-12-18)  - LOCKSTEP AUTO. "Auto" now prefers EMQX first, then the Beelink (the SAME order the
       S20 app uses), so the operator and the robot always land on the SAME broker and can never split. When
       connected but the robot isn't seen, the status now says to check the robot is on the same broker.
@@ -511,6 +514,7 @@ body.tpad-on .vstop, body.tpad-on .vstrip button { display: none; }
       <!-- REV 1.7: how the video travels + the Force relay button, on the simple screen too -->
       <div class="gearrow">
         <span class="relaystat mono" id="relayStat">Video: —</span>
+        <button id="btnVideo" type="button" aria-pressed="false" title="show / hide the robot's camera">📹 Video: OFF</button>
         <button id="btnAudio" type="button" aria-pressed="false" title="two-way audio: talk to the robot and hear it">🎙 Audio: OFF</button>
         <button id="btnRelay" type="button" aria-pressed="false" title="video only through the Cloudflare relay">☁ Force relay</button>
         <button id="btnGear" type="button" title="expert screen (code)" aria-label="Expert screen">⚙</button>
@@ -1619,6 +1623,7 @@ $("vOn").addEventListener("change", e => {
   vid.relayStage = 0; vid.stageNoPass = false;    // REV 1.8: direct first again
   if (!vid.on) videoDrop("video switched off");
   else { vid.helloAt = -1e9; vid.helloGap = V_HELLO_GAP; vid.awaitingOffer = false; }
+  if (typeof updateVideoBtn === "function") updateVideoBtn();   // REV 2.11
 });
 /* REV 1.2: "Force relay" test switch: start the link again, the new way */
 $("vRelay").checked = false;
@@ -1636,6 +1641,21 @@ $("vRelay").addEventListener("change", e => {
 });
 $("btnAudio").addEventListener("click", toggleAudio);   // REV 2.4: two-way audio on/off
 updateAudioBtn();
+/* REV 2.11: a VISIBLE video on/off button for the simple screen (the "Show the robot's camera"
+   checkbox lives in .vbelow, which the simple screen hides, so phones/laptops had no video control). */
+function updateVideoBtn() {
+  const b = document.getElementById("btnVideo");
+  if (!b) return;
+  b.textContent = vid.on ? "📹 Video: ON" : "📹 Video: OFF";
+  b.setAttribute("aria-pressed", String(vid.on));
+}
+document.getElementById("btnVideo").addEventListener("click", () => {
+  const box = $("vOn");
+  box.checked = !box.checked;
+  box.dispatchEvent(new Event("change"));   // run the exact same logic the checkbox does
+  updateVideoBtn();
+});
+updateVideoBtn();
 $("vMsg").addEventListener("click", () => {      // "take the picture back" from another device
   if (!vid.takenOver) return;
   vid.takenOver = false; vid.helloAt = -1e9; vid.helloGap = V_HELLO_GAP; vid.awaitingOffer = false;
