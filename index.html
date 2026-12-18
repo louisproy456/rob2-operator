@@ -2,6 +2,16 @@
 <!--
   Rob2 Operator - universal browser controller for Rob2
   =====================================================
+  REV 2.9  (2026-12-18)  - DEFAULT BROKER = EMQX (the Beelink is down). A fresh device now starts on EMQX;
+      the Auto / Beelink / EMQX switch still lets anyone go back to the Beelink whenever they choose. Fill
+      the EMQX login in Settings. (Only the stored default changed; a device that already chose a broker keeps it.)
+  REV 2.8  (2026-12-15)  - EASY INSTALL. The Beelink boxes come pre-filled (address, port, path, user, robot id)
+      so a first-timer only types the password and taps Connect. A plain-language "What do I type here?" help
+      panel sits at the top of Settings, with where-to-get-it notes for the password and the EMQX backup.
+  REV 2.7  (2026-12-14)  - BACKUP BROKER + FAILOVER. A broker switch (Auto / Beelink / EMQX) is on the main
+      screen, and a 2nd broker (EMQX Cloud) can be filled in Settings. In Auto the page uses the Beelink,
+      fails over to EMQX when the Beelink can't be reached, then comes home on its own. Green = Beelink,
+      blue = EMQX (matching the tablet's M LED). The EMQX password stays on this device, never in this file.
   REV 2.6  (2026-10-25)  - CACHE-BUSTER: no-cache meta tags so the browser always loads the latest page.
       From now on, pushing a new index.html shows up right away - no more "still shows the old REV".
       (You may need ONE hard-refresh to load this 2.6; after that, future updates appear on their own.)
@@ -17,7 +27,7 @@
   REV 2.3  (2026-10-22)  - WORDING ONLY: the old broker name renamed to "MQTT" everywhere (tablet app REV 4.3).
       * No code change. You run your own Mosquitto broker now, so the old broker's name is gone.
   REV 2.2  (2026-10-21)  - YOUR OWN MQTT BROKER (tablet app REV 4.2)
-      * No code change here. In Settings (⚙ 1956) put your own broker: Host = your Cloudflare Tunnel
+      * No code change here. In Settings (⚙ 1234) put your own broker: Host = your Cloudflare Tunnel
         hostname (or DuckDNS name), Port = 443 (tunnel) or 8084 (Let's Encrypt), Path = /mqtt, and the
         robot's user/password. The page always uses secure WebSocket (wss), as a browser must.
   REV 2.1  (2026-10-20)  - SEND A LICENCE TO THE TABLET (tablet app REV 4.1)
@@ -111,7 +121,7 @@
       * The phone tells the robot "operator online" only when you tap START DRIVING, and
         "operator offline" when you tap STOP DRIVING. In between the robot's LED blinks
         WHITE (waiting), so you see at a glance whether the phone is driving.
-      * EXPERT SCREEN: the ⚙ button + the code 1956 (asked once per visit, until the page is
+      * EXPERT SCREEN: the ⚙ button + the code 1234 (asked once per visit, until the page is
         closed). It shows everything: settings and login, device check, robot details, PING,
         video numbers, the LED colour bar. "◀ Simple screen" goes back.
         NOTE: the page is public on GitHub, so the code is a CHILD LOCK against changing
@@ -276,6 +286,11 @@ section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .8px; c
 .pill.ok { background: var(--ok-bg); color: var(--ok); }
 .pill.warn { background: var(--warn-bg); color: var(--warn); }
 .pill.bad { background: var(--bad-bg); color: var(--bad); }
+.pill.emqx { background:#15294d; color:#7ab0ff; }              /* REV 2.7: EMQX blue */
+#brokerSwitch { margin:8px 0; gap:6px; align-items:center; }
+.brkbtn { font:12px var(--mono); padding:4px 10px; border-radius:999px; border:1px solid var(--line); background:transparent; color:inherit; cursor:pointer; }
+.brkbtn.on { background:#2962ff; color:#fff; border-color:transparent; }
+.liveBeelink { color: var(--ok); } .liveEmqx { color:#7ab0ff; }
 .small { font-size: 12px; color: var(--muted); }
 .mono { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
 button {
@@ -523,9 +538,18 @@ body.tpad-on .vstop, body.tpad-on .vstrip button { display: none; }
   <!-- ===================== STEP 2: ROBOT LINK ===================== -->
   <section id="link">
     <h2>2 · Robot link (MQTT)</h2>
+    <p class="small" id="easyHint" style="margin:-2px 0 8px">&#x2705; Almost everything is already filled in. Usually you only need to type the <b>password</b> in Settings, then tap <b>Connect</b>. The broker switch starts on <b>EMQX</b> (the Beelink is down) &mdash; you can switch back to Beelink or Auto anytime.</p>
     <div class="row" id="linkPills">
       <span class="pill warn" id="pillBroker">MQTT: not connected</span>
       <span class="pill warn" id="pillRobot">Robot: ?</span>
+    </div>
+    <!-- REV 2.7: the broker switch — tap to choose Auto / Beelink / EMQX -->
+    <div class="row" id="brokerSwitch">
+      <span class="small" style="align-self:center">Broker:</span>
+      <button type="button" class="brkbtn" data-mode="auto">Auto</button>
+      <button type="button" class="brkbtn" data-mode="primary">&#x1F7E2; Beelink</button>
+      <button type="button" class="brkbtn" data-mode="backup">&#x1F535; EMQX</button>
+      <span class="small" id="brokerLive" style="align-self:center"></span>
     </div>
     <div id="linkMsg" hidden></div>
 
@@ -537,13 +561,34 @@ body.tpad-on .vstop, body.tpad-on .vstrip button { display: none; }
 
     <details id="settingsBox" open>
       <summary>Settings</summary>
+
+      <!-- REV 2.8: plain-language help for first-timers -->
+      <details id="helpBox" style="margin:4px 0 12px;background:var(--faint,#eef2f6);border:1px solid var(--line);border-radius:10px;padding:4px 12px">
+        <summary style="cursor:pointer;font-weight:700">&#x2753; What do I type here? (tap to open)</summary>
+        <div class="small" style="padding:6px 2px 10px;line-height:1.6">
+          <p><b>Good news:</b> the boxes are already filled in for the usual robot. For most people, the only box to fill is the <b>Password</b> &mdash; then tap <b>Connect</b>.</p>
+          <p><b>Box by box (Beelink &mdash; the robot's home broker):</b></p>
+          <ul style="margin:4px 0 4px 2px;padding-left:18px">
+            <li><b>Broker address</b> &mdash; already set to <code>rob21ab.duckdns.org</code>. Leave it unless you were given a different address.</li>
+            <li><b>Port</b> &mdash; already <code>8084</code>. Leave it.</li>
+            <li><b>Path</b> &mdash; already <code>/mqtt</code>. Leave it.</li>
+            <li><b>User name</b> &mdash; already <code>bot1</code>. Leave it.</li>
+            <li><b>Password</b> &mdash; <b>type the broker password you were given.</b> Tick &ldquo;show the password&rdquo; to check it. It is saved only on this device.</li>
+            <li><b>Robot id</b> &mdash; already <code>bot1</code>. Only change it if you were told to use a different robot.</li>
+          </ul>
+          <p><b>Backup broker (EMQX Cloud)</b> &mdash; optional. It lets the robot keep working if the home internet drops. Fill the three EMQX boxes only if you were given an EMQX address, user and password; otherwise leave them blank. Port <code>8084</code> and path <code>/mqtt</code> are already set.</p>
+          <p><b>Broker switch</b> (above) &mdash; leave it on <b>Auto</b>. It uses the Beelink and falls back to EMQX on its own.</p>
+          <p><b>If it won&rsquo;t connect:</b> check the password first (most common), then that you have internet. The message under the buttons tells you what went wrong.</p>
+        </div>
+      </details>
+
       <form class="form" id="settings" autocomplete="off">
-        <label for="fHost">Broker address</label><input id="fHost" type="text" inputmode="url" autocapitalize="off" spellcheck="false">
-        <label for="fPort">Port (WebSocket TLS)</label><input id="fPort" type="number" min="1" max="65535">
-        <label for="fPath">Path</label><input id="fPath" type="text" autocapitalize="off" spellcheck="false">
-        <label for="fUser">User name</label><input id="fUser" type="text" autocapitalize="off" autocomplete="username" spellcheck="false">
-        <label for="fPass">Password</label><input id="fPass" type="password" autocomplete="current-password">
-        <label for="fRobot">Robot id</label><input id="fRobot" type="text" autocapitalize="off" spellcheck="false">
+        <label for="fHost">Broker address</label><input id="fHost" type="text" inputmode="url" autocapitalize="off" spellcheck="false" placeholder="rob21ab.duckdns.org (already filled)">
+        <label for="fPort">Port (WebSocket TLS)</label><input id="fPort" type="number" min="1" max="65535" placeholder="8084">
+        <label for="fPath">Path</label><input id="fPath" type="text" autocapitalize="off" spellcheck="false" placeholder="/mqtt">
+        <label for="fUser">User name</label><input id="fUser" type="text" autocapitalize="off" autocomplete="username" spellcheck="false" placeholder="bot1">
+        <label for="fPass">Password</label><input id="fPass" type="password" autocomplete="current-password" placeholder="type the broker password">
+        <label for="fRobot">Robot id</label><input id="fRobot" type="text" autocapitalize="off" spellcheck="false" placeholder="bot1">
         <label class="span2"><input id="fShow" type="checkbox"> show the password</label>
         <label class="span2"><input id="fRemember" type="checkbox" checked> remember these settings on this device</label>
         <div class="row span2">
@@ -551,6 +596,22 @@ body.tpad-on .vstop, body.tpad-on .vstrip button { display: none; }
         </div>
       </form>
       <p class="small">The password stays on this device (in this browser). It is never put in the page on GitHub.</p>
+
+      <!-- REV 2.7: BACKUP broker (EMQX Cloud) -->
+      <form class="form" id="settings2" autocomplete="off" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+        <label class="span2"><b>Backup broker &mdash; EMQX Cloud (automatic failover)</b></label>
+        <label for="fHost2">EMQX address</label><input id="fHost2" type="text" inputmode="url" autocapitalize="off" spellcheck="false" placeholder="abcd1234.ala.us-east-1.emqxsl.com">
+        <label for="fPort2">Port (WebSocket TLS)</label><input id="fPort2" type="number" min="1" max="65535">
+        <label for="fPath2">Path</label><input id="fPath2" type="text" autocapitalize="off" spellcheck="false">
+        <label for="fUser2">User name</label><input id="fUser2" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="your EMQX user">
+        <label for="fPass2">Password</label><input id="fPass2" type="password" autocomplete="off" placeholder="your EMQX password">
+        <label class="span2"><input id="fShow2" type="checkbox"> show the password</label>
+        <div class="row span2">
+          <button id="btnSaveBackup" type="button" class="primary">Save backup</button>
+          <button id="btnForgetBackup" type="button">Forget backup</button>
+        </div>
+      </form>
+      <p class="small">EMQX Serverless uses port 8084, path /mqtt. The EMQX password also stays on this device &mdash; never in the page on GitHub.</p>
     </details>
 
     <div class="info mono" id="robotInfo"></div>
@@ -704,8 +765,75 @@ let speedI = SPEED_START;
    Same topics, same messages, same Last Will as robot_link.py / robot_operator.py.
    NO motion command is sent in this step.
    ======================================================================= */
-const DEFAULTS = { host: "", port: 443, path: "/mqtt", user: "", pass: "", robot: "bot1" };   // REV 2.2: your own broker (Cloudflare Tunnel = 443)
+const DEFAULTS = { host: "rob21ab.duckdns.org", port: 8084, path: "/mqtt", user: "bot1", pass: "", robot: "bot1" };   // REV 2.8: pre-filled Beelink (only the password is left blank)
 const SETTINGS_KEY = "rob2.settings.v1";
+
+/* ===== REV 2.7: BACKUP broker (EMQX Cloud) + which-broker switch ===== */
+const DEFAULTS2 = { host: "", port: 8084, path: "/mqtt", user: "", pass: "" };   // EMQX Serverless = wss 8084 /mqtt
+const SETTINGS2_KEY = "rob2.settings2.v1";
+const BROKER_MODE_KEY = "rob2.brokermode.v1";
+let homeProbe = null, homeProbeClient = null;    // while on EMQX (Auto): watch the Beelink to come home
+
+function loadBackup() { let s = {}; try { s = JSON.parse(localStorage.getItem(SETTINGS2_KEY) || "{}"); } catch (e) {} return Object.assign({}, DEFAULTS2, s); }
+function haveBackup() { const s = loadBackup(); return !!(s.host && s.user && s.pass); }
+function brokerMode() { const m = localStorage.getItem(BROKER_MODE_KEY); return (m === "primary" || m === "auto") ? m : "backup"; }   // REV 2.9: default EMQX (Beelink down)
+function setBrokerMode(m) { try { localStorage.setItem(BROKER_MODE_KEY, m); } catch (e) {} }
+function brokerName(which) { return which === "backup" ? "EMQX" : "Beelink"; }
+function brokerConf(which) {
+  const p = loadSettings();
+  if (which === "backup") { const b = loadBackup(); return { host: b.host, port: b.port, path: b.path, user: b.user, pass: b.pass, robot: p.robot || DEFAULTS.robot }; }
+  return p;   // primary = the Beelink settings
+}
+function initialBroker() { const m = brokerMode(); if (m === "backup" && haveBackup()) return "backup"; return "primary"; }
+function nextBroker(cur) {
+  const m = brokerMode();
+  if (m === "primary") return "primary";
+  if (m === "backup") return haveBackup() ? "backup" : "primary";
+  return haveBackup() ? (cur === "primary" ? "backup" : "primary") : "primary";   // auto
+}
+function switchBroker(which) { if (link.client) { try { link.client.end(true); } catch (e) {} } link.client = null; openBroker(which); }
+
+/* REV 2.7: highlight the chosen mode + show which broker is live (green/blue). */
+function updateBrokerSwitch() {
+  const m = brokerMode();
+  document.querySelectorAll(".brkbtn").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  const live = document.getElementById("brokerLive");
+  if (live) {
+    if (link.connected) { live.textContent = (link.which === "backup" ? "\u25CF EMQX" : "\u25CF Beelink"); live.className = "small " + (link.which === "backup" ? "liveEmqx" : "liveBeelink"); }
+    else { live.textContent = ""; live.className = "small"; }
+  }
+}
+
+/* REV 2.7: while parked on EMQX (Auto), probe the Beelink every 60 s; come home when it answers. */
+function stopHomeProbe() { if (homeProbe) { clearTimeout(homeProbe); homeProbe = null; } if (homeProbeClient) { try { homeProbeClient.end(true); } catch (e) {} homeProbeClient = null; } }
+function startHomeProbe() {
+  stopHomeProbe();
+  homeProbe = setTimeout(function tick() {
+    if (brokerMode() !== "auto" || link.which !== "backup" || !link.connected) return;
+    const p = loadSettings();
+    if (!(p.host && p.user && p.pass)) { homeProbe = setTimeout(tick, 60000); return; }
+    const local = p.host === "localhost" || p.host.startsWith("127.");
+    const url = `${local ? "ws" : "wss"}://${p.host}:${p.port}${p.path}`;
+    let done = false;
+    const probe = mqtt.connect(url, { clientId: `op-probe-${SID}`, username: p.user, password: p.pass, protocolVersion: 5, clean: true, keepalive: 10, reconnectPeriod: 0, connectTimeout: 6000 });
+    homeProbeClient = probe;
+    probe.on("connect", () => {
+      if (done) return; done = true; try { probe.end(true); } catch (e) {} homeProbeClient = null;
+      if (brokerMode() === "auto" && link.which === "backup") { say("ok", "Beelink is back \u2014 switching home."); switchBroker("primary"); }
+    });
+    const fail = () => { if (done) return; done = true; try { probe.end(true); } catch (e) {} homeProbeClient = null; homeProbe = setTimeout(tick, 60000); };
+    probe.on("error", fail); probe.on("close", fail);
+  }, 60000);
+}
+
+/* REV 2.7: EMQX settings form helpers. */
+function fillForm2(s) { $("fHost2").value = s.host; $("fPort2").value = s.port; $("fPath2").value = s.path; $("fUser2").value = s.user; $("fPass2").value = s.pass; }
+function readForm2() {
+  return { host: $("fHost2").value.trim().replace(/^[a-z]+:\/\//i, "").replace(/[:/].*$/, ""),
+           port: parseInt($("fPort2").value, 10) || DEFAULTS2.port,
+           path: "/" + $("fPath2").value.trim().replace(/^\/+/, ""),
+           user: $("fUser2").value.trim(), pass: $("fPass2").value };
+}
 
 function topics(robot) {                    // same as topics() in robot_link.py
   const base = `robot/${robot}`;
@@ -719,7 +847,7 @@ function topics(robot) {                    // same as topics() in robot_link.py
 const SID = Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, "0")).join("");
 
 const link = {
-  client: null, T: null, robot: null,
+  client: null, T: null, robot: null, which: "primary",   // REV 2.7: which broker is live
   connected: false, everConnected: false,
   online: false,                            // REV 0.11: we told the robot "operator online" (= START DRIVING)
   robotStatus: "?", robotState: {}, stateRx: 0,
@@ -759,11 +887,35 @@ function say(kind, text) {                  // one message line under the pills
 }
 
 /* ---- connect / disconnect ---- */
+/* REV 2.7: Settings "Connect" saves the Beelink login, then (re)connects per the broker switch. */
 function connectLink(ev) {
   if (ev) ev.preventDefault();
   const s = readForm();
   if (!s.host || !s.user || !s.pass) { say("bad", "Fill in the broker address, the user name and the password first."); return; }
   if ($("fRemember").checked) { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch (e) {} }
+  startLink();
+}
+
+/* REV 2.7: pick the broker from the switch (Auto/Beelink/EMQX), drop any old client, then dial. */
+function startLink() {
+  if (link.client) { try { link.client.end(true); } catch (e) {} link.client = null; }
+  stopHomeProbe();
+  openBroker(initialBroker());
+}
+
+/* REV 2.7: connect to ONE broker. "primary" = Beelink, "backup" = EMQX. */
+function openBroker(which) {
+  const s = brokerConf(which);
+  link.which = which;
+  if (!s.host || !s.user || !s.pass) {
+    if (brokerMode() === "auto") {
+      const o = which === "primary" ? "backup" : "primary";
+      if ((o === "backup" && haveBackup()) || (o === "primary" && haveLogin())) { openBroker(o); return; }
+    }
+    say("bad", `${brokerName(which)} is not set up \u2014 tap \u2699 (code 1234) and fill it in.`);
+    setPill("pillBroker", "bad", `MQTT: ${brokerName(which)} not set up`);
+    return;
+  }
   if (link.client) { try { link.client.end(true); } catch (e) {} }
 
   videoReset("a new connection");                 // REV 0.7
@@ -795,8 +947,10 @@ function connectLink(ev) {
   client.on("connect", () => {
     if (client !== link.client) return;
     link.connected = true; link.everConnected = true;
-    say("ok", "Connected to MQTT. Tap START DRIVING to drive.");
-    setPill("pillBroker", "ok", "MQTT: connected");
+    const nm = brokerName(link.which);                                  // REV 2.7
+    say("ok", `Connected to ${nm}. Tap START DRIVING to drive.`);
+    setPill("pillBroker", link.which === "backup" ? "emqx" : "ok", `MQTT: connected \u00B7 ${nm}`);
+    updateBrokerSwitch();
     $("btnPing").disabled = false;
     $("settingsBox").open = false;
     client.subscribe({ [link.T.state]: { qos: 0 }, [link.T.status]: { qos: 1 }, [link.T.pong]: { qos: 0 },
@@ -805,6 +959,8 @@ function connectLink(ev) {
     // REV 0.11: connecting says NOTHING to the robot. "operator online" is sent by START DRIVING.
     // After a reconnect while driving, say it again (MQTT may have published our Last Will).
     if (drive.armed) { client.publish(link.T.op_status, "online", { qos: 1, retain: true }); link.online = true; }
+    // REV 2.7: parked on EMQX in Auto -> watch the Beelink and come home when it answers.
+    if (brokerMode() === "auto" && link.which === "backup") startHomeProbe(); else stopHomeProbe();
   });
 
   client.on("message", (topic, payload) => {
@@ -849,15 +1005,26 @@ function connectLink(ev) {
     link.connected = false; $("btnPing").disabled = true;
     if (link.refused) return;                 // the "login refused" message stays on screen
     if (!link.everConnected) {
+      // REV 2.7: in Auto, a broker we can't reach makes us fail over to the other one.
+      const nxt = nextBroker(link.which);
+      if (brokerMode() === "auto" && nxt !== link.which) {
+        say("warn", `${brokerName(link.which)} not reachable \u2014 switching to ${brokerName(nxt)}\u2026`);
+        setPill("pillBroker", "warn", `MQTT: trying ${brokerName(nxt)}\u2026`);
+        try { client.end(true); } catch (e) {}
+        if (client === link.client) link.client = null;
+        setTimeout(() => { if (!link.client) openBroker(nxt); }, 800);
+        return;
+      }
       say("bad", "Could not reach the broker. Check the address, the port (8084), the path (/mqtt) and your internet. Trying again…");
-      setPill("pillBroker", "bad", "MQTT: cannot connect");
+      setPill("pillBroker", "bad", `MQTT: cannot connect (${brokerName(link.which)})`);
     } else {
-      setPill("pillBroker", "warn", "MQTT: reconnecting…");
+      setPill("pillBroker", "warn", `MQTT: reconnecting\u2026 (${brokerName(link.which)})`);
     }
   });
 }
 
 function disconnectLink() {
+  stopHomeProbe();                                  // REV 2.7
   const client = link.client;
   if (!client) return;
   if (drive.armed) setArmed(false, "you disconnected");
@@ -871,12 +1038,37 @@ function disconnectLink() {
   setPill("pillRobot", "warn", "Robot: ?");
   $("btnDisconnect").disabled = true; $("btnPing").disabled = true; $("settingsBox").open = true;
   say("ok", "Disconnected.");
+  updateBrokerSwitch();                             // REV 2.7
 }
 
 function setPill(id, kind, text) { const el = $(id); el.className = "pill " + kind; el.textContent = text; }
 
 $("settings").addEventListener("submit", connectLink);
 $("btnDisconnect").addEventListener("click", disconnectLink);
+
+/* ===== REV 2.7: EMQX settings + broker switch wiring ===== */
+fillForm2(loadBackup());
+$("fShow2").addEventListener("change", e => { $("fPass2").type = e.target.checked ? "text" : "password"; });
+$("btnSaveBackup").addEventListener("click", () => {
+  const s = readForm2();
+  if (!s.host || !s.user || !s.pass) { say("bad", "Fill in the EMQX address, the user name and the password."); return; }
+  try { localStorage.setItem(SETTINGS2_KEY, JSON.stringify(s)); } catch (e) {}
+  say("ok", "Backup (EMQX) saved on this device.");
+  updateBrokerSwitch();
+});
+$("btnForgetBackup").addEventListener("click", () => {
+  try { localStorage.removeItem(SETTINGS2_KEY); } catch (e) {}
+  fillForm2(DEFAULTS2);
+  say("ok", "Backup (EMQX) removed from this device.");
+});
+document.querySelectorAll(".brkbtn").forEach(b => b.addEventListener("click", () => {
+  setBrokerMode(b.dataset.mode);
+  updateBrokerSwitch();
+  const label = b.dataset.mode === "auto" ? "Auto" : brokerName(b.dataset.mode);
+  say("warn", `Broker set to ${label}. Reconnecting\u2026`);
+  startLink();
+}));
+updateBrokerSwitch();
 // Leaving the page: say "offline" ourselves (the Last Will is the backup).
 window.addEventListener("pagehide", () => {
   if (link.client && link.client.connected) {
@@ -1572,7 +1764,7 @@ function renderVideo() {
   const msg = $("vMsg");
   let text = "", tap = false;
   if (!vid.on) text = "Video is OFF. Tick “Show the robot's camera” (hold the phone upright).";
-  else if (!linked) text = haveLogin() ? "Connecting to MQTT…" : "First time: tap ⚙ (code 1956) and type the MQTT login once.";
+  else if (!linked) text = haveLogin() ? "Connecting to MQTT…" : "First time: tap ⚙ (code 1234) and type the MQTT login once.";
   else if (vid.noPass && !live) text = "Force relay is ON, but the tablet sent no relay pass: needs tablet app REV 3.2 with the Cloudflare key typed in (or switch Force relay OFF).";
   else if (vid.takenOver) { text = "Another device is watching the robot's camera. Tap here to take the picture back."; tap = true; }
   else if (vid.camState === "offline") text = "The tablet's camera is off: switch VIDEO TO PHONE ON in the tablet app.";
@@ -1788,7 +1980,7 @@ function renderTouch() {
   const note = $("tNote");
   let text = "";
   if (!linked) text = haveLogin() ? (link.refused ? "MQTT refused the login: tap ⚙ to check it." : "Connecting to MQTT…")
-                                   : "First time: tap ⚙ (code 1956), type the MQTT login, tick “remember”, press Connect.";
+                                   : "First time: tap ⚙ (code 1234), type the MQTT login, tick “remember”, press Connect.";
   else if (drive.estopNote && drive.estopNote.startsWith("E-STOP")) text = "E-STOP is ON: press Reset e-stop, then let go of everything, to drive again.";
   else if (!drive.armed && drive.offWhy && performance.now() - drive.offAt < 8000) text = drive.offWhy;
   else if (!drive.armed && !document.body.classList.contains("simple")) text = "Driving is OFF. Tap START DRIVING to use the joystick (the robot only moves while your finger is on it).";
@@ -1800,7 +1992,7 @@ renderTouch();
 /* =======================================================================
    REV 0.11 - THE 4 LEDs, THE EXPERT SCREEN (code) AND THE AUTOMATIC CONNECTION
    ======================================================================= */
-const EXPERT_CODE = "1956";            // a CHILD LOCK, not security: this page is public on GitHub
+const EXPERT_CODE = "1234";            // a CHILD LOCK, not security: this page is public on GitHub
 const UNLOCK_KEY = "rob2.expert.ok";   // remembered for this visit only (cleared when the page/tab is closed)
 
 
@@ -1855,12 +2047,11 @@ $("lockCancel").addEventListener("click", () => { $("lockBox").hidden = true; })
 $("btnSimple").addEventListener("click", () => showExpert(false));
 
 /* ---- connect by itself, with the login saved on this phone ---- */
-const _connectLink = connectLink;
 function autoConnect() {
   if (link.client) return;                         // already connected (or connecting)
-  if (!haveLogin()) return;                        // first time: the login is typed on the expert screen
+  if (!haveLogin() && !haveBackup()) return;       // REV 2.7: need at least one broker set up
   link.triedAt = performance.now();
-  _connectLink();
+  startLink();                                     // REV 2.7: picks Beelink/EMQX per the switch
 }
 setTimeout(autoConnect, 300);
 </script>
