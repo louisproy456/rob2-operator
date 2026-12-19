@@ -2,6 +2,10 @@
 <!--
   Rob2 Operator - universal browser controller for Rob2
   =====================================================
+  REV 2.12 (2026-12-18)  - TAKE CONTROL + NON-LATCHING STOP. One driver at a time: tap START DRIVING to take
+      control; a second page shows TAKE CONTROL and grabs it in one tap (the old driver is dropped). STOP ALL
+      is now a plain stop (zeros + release control) with NO e-stop latch and no re-arm. Pairs with S20 app 5.13
+      and firmware 3.1.
   REV 2.11 (2026-12-18)  - VISIBLE VIDEO BUTTON. Added a 📹 Video on/off button to the control strip that
       the SIMPLE screen actually shows (the old "Show the robot's camera" checkbox was hidden on the simple
       screen, so a laptop/phone had no way to start the camera). Everything else unchanged.
@@ -467,7 +471,7 @@ body.tpad-on .vstop, body.tpad-on .vstrip button { display: none; }
       <!-- REV 2.5: the robot's AUDIO plays here, in its OWN element, so it never adds A/V-sync delay to the video. -->
       <audio id="aud" autoplay playsinline style="display:none"></audio>
       <div class="vbadge" id="vBadge">VIDEO OFF</div>
-      <div class="vrev" id="vRev">REV 2.11</div>
+      <div class="vrev" id="vRev">REV 2.12</div>
       <div class="vfrozen" id="vFrozen" hidden>VIDEO FROZEN<small>no new picture for over 1 s — do not drive by this picture</small></div>
       <button class="vmsg" id="vMsg" type="button" disabled>…</button>
       <button class="vstop" id="vStop" type="button" disabled>STOP ALL</button>
@@ -855,7 +859,7 @@ function readForm2() {
 
 function topics(robot) {                    // same as topics() in robot_link.py
   const base = `robot/${robot}`;
-  return { vel: `${base}/cmd/vel`, estop: `${base}/cmd/estop`, op_status: `${base}/operator/status`,
+  return { vel: `${base}/cmd/vel`, estop: `${base}/cmd/estop`, op_status: `${base}/operator/status`, control: `${base}/control`,
            state: `${base}/state`, status: `${base}/status`, ping: `${base}/ping`, pong: `${base}/pong`,
            upd: `${base}/admin/update`, updStatus: `${base}/admin/update/status`,
            lic: `${base}/admin/licence`, licStatus: `${base}/admin/licence/status` };   // REV 2.0 / 2.1
@@ -863,6 +867,7 @@ function topics(robot) {                    // same as topics() in robot_link.py
 
 // A new session id every time the page loads (like uuid4().hex[:8] in Python)
 const SID = Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, "0")).join("");
+let controllerSid = "";   // REV 2.12: the sid of the operator that currently holds control ("" = nobody)
 
 const link = {
   client: null, T: null, robot: null, which: "primary",   // REV 2.7: which broker is live
@@ -972,7 +977,9 @@ function openBroker(which) {
     $("btnPing").disabled = false;
     $("settingsBox").open = false;
     client.subscribe({ [link.T.state]: { qos: 0 }, [link.T.status]: { qos: 1 }, [link.T.pong]: { qos: 0 },
+                       [link.T.control]: { qos: 1 },                                             // REV 2.12: who is driving
                        [link.T.updStatus]: { qos: 1 }, [link.T.licStatus]: { qos: 1 } });        // REV 2.0 / 2.1
+    try { client.publish(link.T.estop, JSON.stringify({ estop: false }), { qos: 1 }); } catch (e) {}  // REV 2.12: clear any old e-stop latch
     videoOnConnect(client);                       // REV 0.7: the 2 video topics
     // REV 0.11: connecting says NOTHING to the robot. "operator online" is sent by START DRIVING.
     // After a reconnect while driving, say it again (MQTT may have published our Last Will).
@@ -1001,6 +1008,12 @@ function openBroker(which) {
       try { link.upd = JSON.parse(text); } catch (e) {}
     } else if (topic === link.T.licStatus) {                         // REV 2.1: the tablet's licence
       try { link.lic = JSON.parse(text); } catch (e) {}
+    } else if (topic === link.T.control) {                           // REV 2.12: who holds control now
+      let sid = "";
+      if (text) { try { sid = JSON.parse(text).sid || ""; } catch (e) {} }
+      controllerSid = sid;
+      if (drive.armed && sid && sid !== SID) setArmed(false, "another operator took control");
+      drawDrive();
     }
   });
 
@@ -1247,10 +1260,32 @@ function sendVel(c) {                       // same message as send_vel() in rob
   drive.last = { v: msg.v, vy: msg.vy, w: msg.w };
 }
 
+/* REV 2.12 — single-driver control: one tap takes over; the old driver is dropped automatically. */
+function claimControl() {
+  if (!link.client || !link.connected) return;
+  controllerSid = SID;
+  const me = JSON.stringify({ sid: SID, name: (navigator.platform || "operator"), at: Date.now() });
+  link.client.publish(link.T.control, me, { qos: 1, retain: true }); noteSent();
+}
+function releaseControl() {
+  if (controllerSid !== SID) return;             // never wipe another operator's control
+  controllerSid = "";
+  if (link.client && link.connected) { link.client.publish(link.T.control, "", { qos: 1, retain: true }); noteSent(); }
+}
+/* REV 2.12 — non-latching hard stop: zeros + release control. No e-stop latch, no re-arm. */
+function stopAll(from) {
+  try { if (link.client && link.connected) { sendVel(ZERO); sendVel(ZERO); } } catch (e) {}
+  setArmed(false, "STOP ALL (" + from + ")");    // sends more zeros + "offline" + releaseControl()
+  releaseControl();
+  drive.estopNote = "Stopped. Tap START DRIVING / TAKE CONTROL to drive again.";
+  drawDrive();
+}
+
 function driveTick() {
   const c = currentCommand();
   if (!drive.armed) return;
   if (!link.client || !link.connected) { setArmed(false, "the robot link dropped"); return; }
+  if (controllerSid && controllerSid !== SID) { setArmed(false, "another operator took control"); return; }   // REV 2.12
   const now = performance.now();
   const moving = drive.last.v || drive.last.vy || drive.last.w;
   const stopNow = moving && !c.v && !c.vy && !c.w;            // a STOP goes out right away...
@@ -1274,6 +1309,7 @@ function setArmed(on, why) {
     // REV 0.11: NOW tell the robot "operator online" (retained), then start the commands a moment later,
     // so the robot hears "online" first. Its LED stops blinking white.
     if (!link.online) { link.client.publish(link.T.op_status, "online", { qos: 1, retain: true }); noteSent(); link.online = true; }
+    claimControl();                               // REV 2.12: taking the wheel
     drive.nextT = performance.now() + 150;
     if ("wakeLock" in navigator) navigator.wakeLock.request("screen").then(w => { drive.wake = w; }).catch(() => {});
   } else {
@@ -1290,6 +1326,7 @@ function setArmed(on, why) {
       if (!drive.armed) link.online = false;
     }, 3 * PERIOD_MS);
     drive.last = { v: 0, vy: 0, w: 0 };
+    releaseControl();                             // REV 2.12: give up the wheel when driving stops
     if (drive.wake) { try { drive.wake.release(); } catch (e) {} drive.wake = null; }
   }
   drawDrive(why);
@@ -1314,7 +1351,7 @@ function drawDrive(why) {                   // the touch panel shows the reason 
 window.addEventListener("keydown", (e) => {
   if (e.code !== "Space" || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
   e.preventDefault();
-  if (!e.repeat) estop(true, "SPACE key");
+  if (!e.repeat) stopAll("SPACE key");
 });
 
 /* SAFETY: anything that takes the page out of your hands switches driving OFF */
@@ -1660,7 +1697,7 @@ $("vMsg").addEventListener("click", () => {      // "take the picture back" from
   if (!vid.takenOver) return;
   vid.takenOver = false; vid.helloAt = -1e9; vid.helloGap = V_HELLO_GAP; vid.awaitingOffer = false;
 });
-$("vStop").addEventListener("click", () => estop(true, "STOP ALL on the video"));
+$("vStop").addEventListener("click", () => stopAll("video"));
 $("vReset").addEventListener("click", () => estop(false, "button on the video"));
 window.addEventListener("pagehide", () => videoDrop("page closed"));
 
@@ -1989,7 +2026,7 @@ $("tArm").addEventListener("click", () => {
   if (!drive.armed && sidewaysQuery.matches) return;               // REV 1.1: upright only
   drive.estopNote = ""; setArmed(!drive.armed);
 });
-$("tStop").addEventListener("click", () => estop(true, "touch STOP ALL"));
+$("tStop").addEventListener("click", () => stopAll("touch"));
 $("tReset").addEventListener("click", () => estop(false, "touch Reset"));
 [...$("tSpeed").children].forEach((b, i) => b.addEventListener("click", () => { speedI = i; }));
 
@@ -2001,7 +2038,7 @@ function renderTouch() {
   if (!drive.armed && document.body.classList.contains("simple") && (touch.pos !== null || touch.rot !== null)) touchReleaseAll();
   const tArm = $("tArm");
   tArm.disabled = !linked;
-  tArm.textContent = drive.armed ? "STOP DRIVING" : "START DRIVING";
+  tArm.textContent = drive.armed ? "STOP DRIVING" : (controllerSid && controllerSid !== SID ? "TAKE CONTROL" : "START DRIVING");
   tArm.classList.toggle("go", !drive.armed);
   tArm.classList.toggle("stopdrv", drive.armed);
   $("tStop").disabled = $("tReset").disabled = !linked;
